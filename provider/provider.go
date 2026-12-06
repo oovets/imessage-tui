@@ -73,6 +73,22 @@ type AttachmentStreamer interface {
 // ErrAttachmentTooLarge reports an attachment over the limit a caller gave.
 var ErrAttachmentTooLarge = errors.New("attachment is larger than the limit")
 
+// ChatPhotoer is implemented by backends that know a picture for a chat: the
+// person's profile photo in a one-to-one chat, the group's photo otherwise.
+type ChatPhotoer interface {
+	// ChatPhotoID names the chat's current photo, or is empty when it has
+	// none or none has been seen yet. It changes when the photo does, so a
+	// client can keep what it downloaded until then. It makes no request.
+	ChatPhotoID(chatGUID string) string
+	// ChatPhoto writes a small version of the chat's current photo to w and
+	// returns its MIME type, or ErrNoChatPhoto. A limit above zero caps the
+	// bytes written as for StreamAttachment.
+	ChatPhoto(ctx context.Context, chatGUID string, w io.Writer, limit int64) (string, error)
+}
+
+// ErrNoChatPhoto reports a chat without a photo.
+var ErrNoChatPhoto = errors.New("chat has no photo")
+
 // LinkPreviewer is implemented by backends that can resolve a URL into preview
 // metadata. iMessage routes this through the BlueBubbles server.
 type LinkPreviewer interface {

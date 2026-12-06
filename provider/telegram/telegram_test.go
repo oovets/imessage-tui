@@ -535,6 +535,69 @@ func TestStreamAttachmentStopsAtTheLimit(t *testing.T) {
 	}
 }
 
+func TestChatPhotosFollowTheProfiles(t *testing.T) {
+	p, api := newTestProvider(t)
+	anna := "tg:100:u200"
+	family := "tg:100:g400"
+	withPhotos := users()
+	withPhotos[1].(*tg.User).Photo = &tg.UserProfilePhoto{PhotoID: 77, DCID: 2}
+	groups := chats()
+	groups[0].(*tg.Chat).Photo = &tg.ChatPhoto{PhotoID: 88, DCID: 2}
+	p.peers.apply(withPhotos, groups)
+
+	if id := p.ChatPhotoID(anna); id != "77" {
+		t.Fatalf("Anna's photo id = %q", id)
+	}
+	if id := p.ChatPhotoID(family); id != "88" {
+		t.Fatalf("group photo id = %q", id)
+	}
+	if id := p.ChatPhotoID("tg:100:u300"); id != "" {
+		t.Fatalf("Bo has no photo but got %q", id)
+	}
+	if id := p.ChatPhotoID("tg:999:u200"); id != "" {
+		t.Fatalf("another account's chat got %q", id)
+	}
+
+	api.reply(&tg.UploadGetFileRequest{}, &tg.UploadFile{Type: &tg.StorageFileJpeg{}, Bytes: []byte("jpeg")})
+	var out bytes.Buffer
+	mime, err := p.ChatPhoto(context.Background(), anna, &out, 1<<20)
+	if err != nil || mime != "image/jpeg" || out.String() != "jpeg" {
+		t.Fatalf("download: %q %q %v", out.String(), mime, err)
+	}
+	request := api.request(&tg.UploadGetFileRequest{}).(*tg.UploadGetFileRequest)
+	location, ok := request.Location.(*tg.InputPeerPhotoFileLocation)
+	if !ok || location.Big || location.PhotoID != 77 {
+		t.Fatalf("asked for %#v", request.Location)
+	}
+	if peer, ok := location.Peer.(*tg.InputPeerUser); !ok || peer.UserID != annaID || peer.AccessHash != annaKey {
+		t.Fatalf("addressed %#v", location.Peer)
+	}
+
+	out.Reset()
+	if _, err := p.ChatPhoto(context.Background(), anna, &out, 2); !errors.Is(err, provider.ErrAttachmentTooLarge) {
+		t.Fatalf("over the limit: %v", err)
+	}
+	if _, err := p.ChatPhoto(context.Background(), "tg:100:u300", &out, 0); !errors.Is(err, provider.ErrNoChatPhoto) {
+		t.Fatalf("no photo: %v", err)
+	}
+
+	// A min user keeps its photo current; removing it clears the id.
+	p.peers.apply([]tg.UserClass{&tg.User{ID: annaID, Min: true, FirstName: "Anna",
+		Photo: &tg.UserProfilePhoto{PhotoID: 79}}}, nil)
+	if id := p.ChatPhotoID(anna); id != "79" {
+		t.Fatalf("after a new photo: %q", id)
+	}
+	p.peers.apply([]tg.UserClass{&tg.User{ID: annaID, FirstName: "Anna", Photo: &tg.UserProfilePhotoEmpty{}}}, nil)
+	if id := p.ChatPhotoID(anna); id != "" {
+		t.Fatalf("after removing the photo: %q", id)
+	}
+	// One seen without the photo field says nothing about it.
+	p.peers.apply(nil, []tg.ChatClass{&tg.ChatForbidden{ID: groupID, Title: "Family"}})
+	if id := p.ChatPhotoID(family); id != "88" {
+		t.Fatalf("a forbidden group forgot its photo: %q", id)
+	}
+}
+
 func TestDocumentsCarryTheirSize(t *testing.T) {
 	p, _ := newTestProvider(t)
 	att, _ := p.media(Peer{Kind: kindGroup, ID: groupID}, &tg.Message{ID: 32, Media: &tg.MessageMediaDocument{

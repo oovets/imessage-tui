@@ -115,6 +115,7 @@ var (
 	_ provider.Provider           = (*Provider)(nil)
 	_ provider.AttachmentStore    = (*Provider)(nil)
 	_ provider.AttachmentStreamer = (*Provider)(nil)
+	_ provider.ChatPhotoer        = (*Provider)(nil)
 	_ provider.Labeler            = (*Provider)(nil)
 )
 
@@ -605,6 +606,54 @@ func (p *Provider) StreamAttachment(ctx context.Context, att models.Attachment, 
 		mime = att.MimeType
 	}
 	return mime, nil
+}
+
+// ChatPhotoID implements provider.ChatPhotoer from the photo ids that came
+// with the dialogs, history and updates.
+func (p *Provider) ChatPhotoID(chatGUID string) string {
+	account, peer, ok := ParseChatGUID(chatGUID)
+	if !ok || account != p.account.ID {
+		return ""
+	}
+	if id := p.peers.photoID(peer); id != 0 {
+		return strconv.FormatInt(id, 10)
+	}
+	return ""
+}
+
+// ChatPhoto implements provider.ChatPhotoer with the 160×160 version Telegram
+// keeps of every profile and group photo.
+func (p *Provider) ChatPhoto(ctx context.Context, chatGUID string, w io.Writer, limit int64) (string, error) {
+	account, peer, ok := ParseChatGUID(chatGUID)
+	if !ok || account != p.account.ID {
+		return "", fmt.Errorf("telegram chat %q is not this account's", chatGUID)
+	}
+	photoID := p.peers.photoID(peer)
+	if photoID == 0 {
+		return "", provider.ErrNoChatPhoto
+	}
+	input, err := p.inputPeer(peer)
+	if err != nil {
+		return "", err
+	}
+	if limit > 0 {
+		w = &limitedWriter{w: w, left: limit}
+	}
+	location := &tg.InputPeerPhotoFileLocation{Peer: input, PhotoID: photoID}
+	kind, err := downloader.NewDownloader().Download(p.api, location).Stream(ctx, w)
+	if err != nil {
+		if errors.Is(err, provider.ErrAttachmentTooLarge) {
+			return "", provider.ErrAttachmentTooLarge
+		}
+		return "", fmt.Errorf("telegram chat photo: %w", err)
+	}
+	switch kind.(type) {
+	case *tg.StorageFilePng:
+		return "image/png", nil
+	case *tg.StorageFileWebp:
+		return "image/webp", nil
+	}
+	return "image/jpeg", nil
 }
 
 // limitedWriter fails a write that would take it past left bytes, which stops
