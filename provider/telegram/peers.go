@@ -20,6 +20,9 @@ type peerTable struct {
 	users    map[int64]userEntry
 	groups   map[int64]string
 	channels map[int64]channelEntry
+	// photos holds each chat's current profile or group photo id; a chat
+	// without one, or not yet seen with its photo field, is absent.
+	photos map[Peer]int64
 }
 
 type userEntry struct {
@@ -42,6 +45,7 @@ func newPeerTable(selfID int64) *peerTable {
 		users:    make(map[int64]userEntry),
 		groups:   make(map[int64]string),
 		channels: make(map[int64]channelEntry),
+		photos:   make(map[Peer]int64),
 	}
 }
 
@@ -68,11 +72,17 @@ func (t *peerTable) apply(users []tg.UserClass, chats []tg.ChatClass) {
 			entry.hash, entry.hasHash = user.AccessHash, true
 		}
 		t.users[user.ID] = entry
+		// A min user still carries the person's current photo; a user without
+		// the field says nothing about it.
+		if user.Photo != nil {
+			t.setPhoto(Peer{Kind: kindUser, ID: user.ID}, userPhotoID(user.Photo))
+		}
 	}
 	for _, c := range chats {
 		switch chat := c.(type) {
 		case *tg.Chat:
 			t.groups[chat.ID] = chat.Title
+			t.setPhoto(Peer{Kind: kindGroup, ID: chat.ID}, chatPhotoID(chat.Photo))
 		case *tg.ChatForbidden:
 			t.groups[chat.ID] = chat.Title
 		case *tg.Channel:
@@ -83,6 +93,7 @@ func (t *peerTable) apply(users []tg.UserClass, chats []tg.ChatClass) {
 				entry.hash, entry.hasHash = chat.AccessHash, true
 			}
 			t.channels[chat.ID] = entry
+			t.setPhoto(Peer{Kind: kindChannel, ID: chat.ID}, chatPhotoID(chat.Photo))
 		case *tg.ChannelForbidden:
 			entry := t.channels[chat.ID]
 			entry.title = chat.Title
@@ -91,6 +102,37 @@ func (t *peerTable) apply(users []tg.UserClass, chats []tg.ChatClass) {
 			t.channels[chat.ID] = entry
 		}
 	}
+}
+
+// setPhoto records a chat's photo id; zero means it has none. The caller holds
+// the lock.
+func (t *peerTable) setPhoto(p Peer, id int64) {
+	if id == 0 {
+		delete(t.photos, p)
+	} else {
+		t.photos[p] = id
+	}
+}
+
+// photoID is the chat's current photo id, or zero.
+func (t *peerTable) photoID(p Peer) int64 {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.photos[p]
+}
+
+func userPhotoID(photo tg.UserProfilePhotoClass) int64 {
+	if p, ok := photo.(*tg.UserProfilePhoto); ok {
+		return p.PhotoID
+	}
+	return 0
+}
+
+func chatPhotoID(photo tg.ChatPhotoClass) int64 {
+	if p, ok := photo.(*tg.ChatPhoto); ok {
+		return p.PhotoID
+	}
+	return 0
 }
 
 // applyEntities records the users and chats that came with an update.
