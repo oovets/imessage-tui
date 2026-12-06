@@ -126,6 +126,7 @@ secret.
 | `React` | `messages.sendReaction` |
 | `MarkRead` | `messages.readHistory`, or `channels.readHistory` for channels and supergroups |
 | `DownloadAttachment` | `upload.getFile` via the downloader, on a message re-fetched first |
+| `StreamAttachment` | The same, written out as it arrives and stopped at the caller's size limit |
 | `Stream` | `updates.Manager` → `UpdateNewMessage`, `UpdateNewChannelMessage`, `UpdateEditMessage`, `UpdateEditChannelMessage`, `UpdateMessageReactions` |
 
 Names are DisplayName on the chat (user's first + last name, group title), no
@@ -140,6 +141,10 @@ says `REACTION_INVALID` and the error reaches the user.
 
 Attachment file references expire, which is why a download re-fetches its
 message first rather than trusting the reference captured at render time.
+`DownloadAttachment` buffers the whole file, so a client that keeps videos or
+documents of any size uses `StreamAttachment` instead: a document's size comes
+with the re-read message, and one over the limit is refused before a byte
+moves; a photo's size is not known up front, so its stream stops at the limit.
 
 ### Rate limits
 
@@ -173,7 +178,7 @@ waits a minute reads as a hung app.
 | Receiving replies | `telegram.go` `replyTo` | The reply header as `ReplyToGUID`, a picked passage as `ReplyQuote` |
 | Reactions | `telegram.go` `React` | Tapback mapping above |
 | Read state | `telegram.go` `MarkRead` | `channels.readHistory` for channels, `messages.readHistory` otherwise |
-| Photos, files | `telegram.go` `DownloadAttachment` | Message re-read for a fresh file reference; largest photo size |
+| Photos, files | `telegram.go` `DownloadAttachment`, `StreamAttachment` | Message re-read for a fresh file reference; largest photo size; documents carry `TotalBytes` |
 | Realtime | `stream.go`, `connection.go` | New and edited messages as events; reactions and deletions drop the cache |
 | Several accounts | `main.go` `connectTelegram` | Names and the network label carry the owner's name when more than one is logged in |
 

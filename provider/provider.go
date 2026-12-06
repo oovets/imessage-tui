@@ -8,7 +8,9 @@
 package provider
 
 import (
+	"context"
 	"errors"
+	"io"
 	"log"
 	"strings"
 
@@ -55,6 +57,21 @@ type AttachmentStore interface {
 	// DownloadAttachment returns the attachment's bytes and its MIME type.
 	DownloadAttachment(att models.Attachment) ([]byte, string, error)
 }
+
+// AttachmentStreamer is implemented by backends that can write an attachment
+// out as it arrives and give up once it passes a size limit, where
+// AttachmentStore buffers the whole file first. A client that keeps videos or
+// documents of any size needs it: buffered, a 2 GB video is 2 GB of memory.
+type AttachmentStreamer interface {
+	// StreamAttachment writes the attachment to w and returns its MIME type.
+	// A limit above zero caps the bytes written: past it, or when the size is
+	// known up front to exceed it, the error is ErrAttachmentTooLarge.
+	// Cancelling ctx stops the transfer.
+	StreamAttachment(ctx context.Context, att models.Attachment, w io.Writer, limit int64) (string, error)
+}
+
+// ErrAttachmentTooLarge reports an attachment over the limit a caller gave.
+var ErrAttachmentTooLarge = errors.New("attachment is larger than the limit")
 
 // LinkPreviewer is implemented by backends that can resolve a URL into preview
 // metadata. iMessage routes this through the BlueBubbles server.

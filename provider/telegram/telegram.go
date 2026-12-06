@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"sort"
 	"strconv"
@@ -111,9 +112,10 @@ type cachedHistory struct {
 }
 
 var (
-	_ provider.Provider        = (*Provider)(nil)
-	_ provider.AttachmentStore = (*Provider)(nil)
-	_ provider.Labeler         = (*Provider)(nil)
+	_ provider.Provider           = (*Provider)(nil)
+	_ provider.AttachmentStore    = (*Provider)(nil)
+	_ provider.AttachmentStreamer = (*Provider)(nil)
+	_ provider.Labeler            = (*Provider)(nil)
 )
 
 // newProvider is the one place a Provider is assembled, for New and tests.
@@ -398,7 +400,7 @@ func (p *Provider) media(peer Peer, msg *tg.Message) (*models.Attachment, string
 		if name == "" {
 			name = fmt.Sprintf("file-%d", msg.ID)
 		}
-		return &models.Attachment{GUID: guid, MimeType: doc.MimeType, FileName: name}, ""
+		return &models.Attachment{GUID: guid, MimeType: doc.MimeType, FileName: name, TotalBytes: doc.Size}, ""
 	case *tg.MessageMediaGeo, *tg.MessageMediaGeoLive, *tg.MessageMediaVenue:
 		return nil, "[location]"
 	case *tg.MessageMediaContact:
@@ -555,35 +557,70 @@ func (p *Provider) MarkRead(chatGUID string) error {
 	return nil
 }
 
-// DownloadAttachment fetches a photo or file.
+// DownloadAttachment fetches a photo or file into memory. StreamAttachment
+// is the one to use for a file of unknown size.
+func (p *Provider) DownloadAttachment(att models.Attachment) ([]byte, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*callTimeout)
+	defer cancel()
+	var buf bytes.Buffer
+	mime, err := p.StreamAttachment(ctx, att, &buf, 0)
+	if err != nil {
+		return nil, "", err
+	}
+	return buf.Bytes(), mime, nil
+}
+
+// StreamAttachment writes a photo or file to w as Telegram sends it.
 //
 // The message is read again first: the file reference that addresses a file
 // on Telegram's servers expires, and one captured when the pane rendered may
-// be hours old by the time someone opens it.
-func (p *Provider) DownloadAttachment(att models.Attachment) ([]byte, string, error) {
+// be hours old by the time someone opens it. That fresh copy also says how
+// big a document is, so one over the limit is refused before any of it moves.
+func (p *Provider) StreamAttachment(ctx context.Context, att models.Attachment, w io.Writer, limit int64) (string, error) {
 	account, peer, msgID, ok := parseFileGUID(att.GUID)
 	if !ok || account != p.account.ID {
-		return nil, "", fmt.Errorf("telegram attachment %q is not this account's", att.GUID)
+		return "", fmt.Errorf("telegram attachment %q is not this account's", att.GUID)
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*callTimeout)
-	defer cancel()
-
 	msg, err := p.fetchMessage(ctx, peer, msgID)
 	if err != nil {
-		return nil, "", err
+		return "", err
 	}
-	location, mime, err := fileLocation(msg)
+	location, mime, size, err := fileLocation(msg)
 	if err != nil {
-		return nil, "", err
+		return "", err
 	}
-	var buf bytes.Buffer
-	if _, err := downloader.NewDownloader().Download(p.api, location).Stream(ctx, &buf); err != nil {
-		return nil, "", fmt.Errorf("telegram download: %w", err)
+	if limit > 0 && size > limit {
+		return "", provider.ErrAttachmentTooLarge
+	}
+	if limit > 0 {
+		w = &limitedWriter{w: w, left: limit}
+	}
+	if _, err := downloader.NewDownloader().Download(p.api, location).Stream(ctx, w); err != nil {
+		if errors.Is(err, provider.ErrAttachmentTooLarge) {
+			return "", provider.ErrAttachmentTooLarge
+		}
+		return "", fmt.Errorf("telegram download: %w", err)
 	}
 	if mime == "" {
 		mime = att.MimeType
 	}
-	return buf.Bytes(), mime, nil
+	return mime, nil
+}
+
+// limitedWriter fails a write that would take it past left bytes, which stops
+// the download: a photo's size is only known once it has arrived.
+type limitedWriter struct {
+	w    io.Writer
+	left int64
+}
+
+func (l *limitedWriter) Write(b []byte) (int, error) {
+	if int64(len(b)) > l.left {
+		return 0, provider.ErrAttachmentTooLarge
+	}
+	n, err := l.w.Write(b)
+	l.left -= int64(n)
+	return n, err
 }
 
 // fetchMessage reads one message fresh from the server.
@@ -619,8 +656,9 @@ func (p *Provider) fetchMessage(ctx context.Context, peer Peer, msgID int) (*tg.
 }
 
 // fileLocation addresses the file behind a message's media: the largest size
-// of a photo, the document itself otherwise.
-func fileLocation(msg *tg.Message) (tg.InputFileLocationClass, string, error) {
+// of a photo, the document itself otherwise. It also gives the MIME type and
+// the size in bytes, or zero for a size it cannot tell.
+func fileLocation(msg *tg.Message) (tg.InputFileLocationClass, string, int64, error) {
 	switch m := msg.Media.(type) {
 	case *tg.MessageMediaPhoto:
 		photo, ok := m.Photo.(*tg.Photo)
@@ -636,7 +674,7 @@ func fileLocation(msg *tg.Message) (tg.InputFileLocationClass, string, error) {
 			AccessHash:    photo.AccessHash,
 			FileReference: photo.FileReference,
 			ThumbSize:     size,
-		}, "image/jpeg", nil
+		}, "image/jpeg", 0, nil
 	case *tg.MessageMediaDocument:
 		doc, ok := m.Document.(*tg.Document)
 		if !ok {
@@ -646,9 +684,9 @@ func fileLocation(msg *tg.Message) (tg.InputFileLocationClass, string, error) {
 			ID:            doc.ID,
 			AccessHash:    doc.AccessHash,
 			FileReference: doc.FileReference,
-		}, doc.MimeType, nil
+		}, doc.MimeType, doc.Size, nil
 	}
-	return nil, "", fmt.Errorf("telegram message %d has no file", msg.ID)
+	return nil, "", 0, fmt.Errorf("telegram message %d has no file", msg.ID)
 }
 
 // largestPhotoSize picks the size type of the biggest rendition. Stripped and

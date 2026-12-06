@@ -1,7 +1,9 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -493,6 +495,53 @@ func TestDownloadRefetchesTheMessageForAFreshReference(t *testing.T) {
 
 	if _, _, err := p.DownloadAttachment(attachmentFor("tgfile:999:g400:30")); err == nil {
 		t.Fatal("downloaded another account's file")
+	}
+}
+
+func TestStreamAttachmentStopsAtTheLimit(t *testing.T) {
+	p, api := newTestProvider(t)
+	p.peers.apply(users(), chats())
+	document := func(size int64) tg.MessagesMessagesClass {
+		return &tg.MessagesMessages{Messages: []tg.MessageClass{&tg.Message{ID: 31, PeerID: &tg.PeerChat{ChatID: groupID},
+			Media: &tg.MessageMediaDocument{Document: &tg.Document{ID: 5, AccessHash: 6, FileReference: []byte("doc"),
+				MimeType: "video/mp4", Size: size}}}}}
+	}
+	api.reply(&tg.UploadGetFileRequest{}, &tg.UploadFile{Type: &tg.StorageFileMp4{}, Bytes: []byte("0123456789")})
+
+	// A document that says it is too big is refused before anything moves.
+	api.reply(&tg.MessagesGetMessagesRequest{}, document(1<<40))
+	var out bytes.Buffer
+	if _, err := p.StreamAttachment(context.Background(), attachmentFor("tgfile:100:g400:31"), &out, 1<<20); !errors.Is(err, provider.ErrAttachmentTooLarge) {
+		t.Fatalf("oversized document: %v", err)
+	}
+	if api.count(&tg.UploadGetFileRequest{}) != 0 {
+		t.Fatal("downloaded a document already known to be too large")
+	}
+
+	// One whose bytes run past the limit is cut off there.
+	api.reply(&tg.MessagesGetMessagesRequest{}, document(0))
+	out.Reset()
+	if _, err := p.StreamAttachment(context.Background(), attachmentFor("tgfile:100:g400:31"), &out, 4); !errors.Is(err, provider.ErrAttachmentTooLarge) {
+		t.Fatalf("over the limit while streaming: %v", err)
+	}
+	if out.Len() > 4 {
+		t.Fatalf("wrote %d bytes past a 4-byte limit", out.Len())
+	}
+
+	out.Reset()
+	mime, err := p.StreamAttachment(context.Background(), attachmentFor("tgfile:100:g400:31"), &out, 10)
+	if err != nil || mime != "video/mp4" || out.String() != "0123456789" {
+		t.Fatalf("within the limit: %q %q %v", out.String(), mime, err)
+	}
+}
+
+func TestDocumentsCarryTheirSize(t *testing.T) {
+	p, _ := newTestProvider(t)
+	att, _ := p.media(Peer{Kind: kindGroup, ID: groupID}, &tg.Message{ID: 32, Media: &tg.MessageMediaDocument{
+		Document: &tg.Document{ID: 1, MimeType: "video/mp4", Size: 12345,
+			Attributes: []tg.DocumentAttributeClass{&tg.DocumentAttributeFilename{FileName: "clip.mp4"}}}}})
+	if att == nil || att.TotalBytes != 12345 || att.FileName != "clip.mp4" {
+		t.Fatalf("document attachment = %+v", att)
 	}
 }
 

@@ -183,6 +183,10 @@ type Attachment struct {
 	Path       string `json:"path"`
 	PathOnDisk string `json:"originalPath"`
 
+	// TotalBytes is the file's size when the backend knows it before a
+	// download, as BlueBubbles and Telegram documents do; zero otherwise.
+	TotalBytes int64 `json:"totalBytes,omitempty"`
+
 	// SourceURL is where the owning backend fetches the bytes, when that is
 	// not something the system opener could do itself. Slack file URLs need
 	// the workspace token, so they live here and never in URL — URL is handed
